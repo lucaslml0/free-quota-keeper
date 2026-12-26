@@ -76,9 +76,26 @@ python3 keeper.py serve --port 8080 # status page for the service URL
 
 Then schedule the daily wake-up with a Sprites Automation (cron + `sleep_if_woken`), set a spend limit (`fly sprites spend-limit set`), and forget about it — that's the point.
 
+## Optional: daily snapshot to Box
+
+With a second connector — [Box](https://fly.io/changelog/more-sprites-connectors-nebius-box-and-nscale/) — each check also files a dated status snapshot (`free-quota-keeper-YYYY-MM-DD.json` + `.md`, platform names, dates, and quota labels only) into a Box folder, so there's a durable paper trail outside GitHub. Same rules as GitHub: the Box token lives in the organization, the Sprite calls the connector gateway with no `Authorization` header, and access is scoped to this Sprite by name prefix. (One gateway quirk worth knowing: uploads go to `/upload/files/content` through the gateway, not the usual Box `/2.0/files/content`.)
+
+It's opt-in and failure-isolated — unset, it doesn't exist; if Box is down, the GitHub issues still file:
+
+```bash
+export FQK_BOX_SNAPSHOT=1            # enable (gateway auto-discovered via
+                                     # sprite-env connectors find box)
+# optional: FQK_BOX_FOLDER_ID=123   # default: find/create "free-quota-keeper"
+python3 keeper.py check --dry-run    # prints the snapshot it would upload
+```
+
+Re-running on the same day uploads a new version of that day's snapshot instead of erroring, so the daily automation stays idempotent.
+
 ## Demo
 
-<!-- TODO: demo video / X post link goes here -->
+Demo post on X: https://x.com/MingluL19015/status/2136800602390729075
+
+Live status page: https://free-quota-keeper-bftw.sprites.app/
 
 The demo shows: the status page on the Sprite URL, the keeper waking up, and a real reminder issue appearing in this repo — filed by a machine that was asleep a second earlier and holds no GitHub token.
 

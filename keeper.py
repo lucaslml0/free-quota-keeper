@@ -18,6 +18,18 @@ Environment (inside a Sprite):
                         If unset, we discover it via
                         `sprite-env connectors find github`.
   FQK_REPO              owner/repo that receives the reminder issues.
+  FQK_BOX_SNAPSHOT      optional: "1" enables a daily status snapshot
+                        (JSON + Markdown) uploaded to Box through the
+                        Sprites Box connector gateway. Unset = skipped
+                        entirely; the GitHub issue flow is unaffected.
+  FQK_BOX_GATEWAY_BASE_URL
+                        gateway base for the Box connector, e.g.
+                        http://sprite.internal/v1/gateway/box/conn_xxx
+                        If unset, discovered via
+                        `sprite-env connectors find box`.
+  FQK_BOX_FOLDER_ID     Box folder id for snapshots (default: find or
+                        create a folder named FQK_BOX_FOLDER_NAME).
+  FQK_BOX_FOLDER_NAME   snapshot folder name (default "free-quota-keeper").
 """
 from __future__ import annotations
 
@@ -26,6 +38,7 @@ import hashlib
 import html
 import json
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -165,14 +178,14 @@ def plan_actions(verdicts: list[Verdict], state: dict) -> list[dict]:
 # GitHub via the Sprites connector gateway (no token in the Sprite)
 # --------------------------------------------------------------------------
 
-def discover_gateway_base() -> str:
-    """Ask sprite-env where the GitHub connector gateway lives."""
+def discover_gateway_base(provider: str = "github") -> str:
+    """Ask sprite-env where a connector gateway lives."""
     out = subprocess.run(
-        ["sprite-env", "connectors", "find", "github"],
+        ["sprite-env", "connectors", "find", provider],
         capture_output=True, text=True, timeout=HTTP_TIMEOUT_SECONDS, check=True)
     info = json.loads(out.stdout)
     if info.get("match") != "connected":
-        raise RuntimeError(f"GitHub connector not usable: match={info.get('match')!r} "
+        raise RuntimeError(f"{provider} connector not usable: match={info.get('match')!r} "
                            f"next_step={info.get('next_step')!r}")
     return info["connector"]["gateway_base_url"].rstrip("/")
 
@@ -241,6 +254,180 @@ def issue_body(v: Verdict, today: date) -> str:
               f"when something changes, and close it when all is well again. "
               f"The keeper is mostly asleep; please do not poke it._"]
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Optional Box snapshot via the Sprites Box connector gateway
+# --------------------------------------------------------------------------
+# Off unless FQK_BOX_SNAPSHOT is truthy. When on, each check uploads a
+# dated JSON + Markdown status snapshot to a Box folder. Same gateway
+# rules as GitHub: no Authorization header, no Box token in the Sprite.
+# Gateway path quirks (see NOTES.md): uploads go to /upload/files/content
+# (NOT /2.0/files/content, which the connector rejects with 403), while
+# folder listing/creation use the regular /2.0/... Box API paths.
+
+def box_snapshot_enabled(env: dict | None = None) -> bool:
+    env = os.environ if env is None else env
+    return env.get("FQK_BOX_SNAPSHOT", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def snapshot_dict(verdicts: list[Verdict], today: date) -> dict:
+    """Desensitized snapshot: platform / dates / quota labels only.
+
+    Deliberately excludes entry notes and ids — a snapshot may be shared
+    more widely than the config it came from.
+    """
+    return {
+        "checked": today.isoformat(),
+        "entries": [
+            {"platform": v.entry.platform,
+             "kind": v.entry.kind,
+             "quota": v.entry.quota,
+             "expires": v.entry.expires or None,
+             "status": v.status,
+             "days_left": v.days_left,
+             "headline": v.headline}
+            for v in verdicts
+        ],
+    }
+
+
+def snapshot_json(verdicts: list[Verdict], today: date) -> str:
+    return json.dumps(snapshot_dict(verdicts, today), indent=2,
+                      ensure_ascii=False) + "\n"
+
+
+def snapshot_markdown(verdicts: list[Verdict], today: date) -> str:
+    icons = {"ok": "🟢", "due_soon": "🟡", "chore_due": "🟠", "expired": "🔴"}
+    lines = [f"# Free Quota Keeper — status {today.isoformat()}", "",
+             "| | Platform | Quota | Expires | Status | Left |",
+             "|---|---|---|---|---|---|"]
+    for v in verdicts:
+        left = "—" if v.days_left is None else f"{v.days_left}d"
+        lines.append(
+            f"| {icons.get(v.status, '')} | {v.entry.platform} "
+            f"| {v.entry.quota or v.entry.kind} "
+            f"| {v.entry.expires or 'recurring'} | {v.status} | {left} |")
+    lines += ["",
+              "_Filed by Free Quota Keeper from a Fly.io Sprite via the "
+              "Box connector. Platform names, dates, and quota labels only._",
+              ""]
+    return "\n".join(lines)
+
+
+def snapshot_files(verdicts: list[Verdict], today: date) -> list[tuple[str, bytes, str]]:
+    """(filename, content, content-type) for one day's snapshot pair."""
+    stem = f"free-quota-keeper-{today.isoformat()}"
+    return [
+        (f"{stem}.json", snapshot_json(verdicts, today).encode(), "application/json"),
+        (f"{stem}.md", snapshot_markdown(verdicts, today).encode(), "text/markdown"),
+    ]
+
+
+def build_multipart(filename: str, parent_id: str, content: bytes,
+                    content_type: str, boundary: str) -> bytes:
+    """Box upload body. The attributes part MUST precede the file part
+    (Box returns 400 metadata_after_file_contents otherwise)."""
+    attributes = json.dumps(
+        {"name": filename, "parent": {"id": str(parent_id)}}).encode()
+    return b"".join([
+        f"--{boundary}\r\n".encode(),
+        b'Content-Disposition: form-data; name="attributes"\r\n',
+        b"Content-Type: application/json\r\n\r\n",
+        attributes, b"\r\n",
+        f"--{boundary}\r\n".encode(),
+        f'Content-Disposition: form-data; name="file"; '
+        f'filename="{filename}"\r\n'.encode(),
+        f"Content-Type: {content_type}\r\n\r\n".encode(),
+        content, b"\r\n",
+        f"--{boundary}--\r\n".encode(),
+    ])
+
+
+class BoxGateway:
+    """Box API calls routed through the Sprites gateway (no token here)."""
+
+    def __init__(self, base_url: str, opener=None):
+        self.base = base_url.rstrip("/")
+        self._open = opener or urllib.request.urlopen
+
+    def _request(self, method: str, path: str, data: bytes | None = None,
+                 content_type: str = "application/json") -> dict:
+        req = urllib.request.Request(
+            f"{self.base}{path}", method=method, data=data,
+            headers={"Content-Type": content_type,
+                     "Accept": "application/json",
+                     "User-Agent": "free-quota-keeper"})
+        with self._open(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+            return json.loads(resp.read().decode() or "{}")
+
+    def ensure_folder(self, name: str) -> str:
+        """Find (or create) a top-level folder by name; return its id."""
+        listing = self._request("GET", "/2.0/folders/0/items?limit=1000")
+        for item in listing.get("entries", []):
+            if item.get("type") == "folder" and item.get("name") == name:
+                return str(item["id"])
+        created = self._request(
+            "POST", "/2.0/folders",
+            json.dumps({"name": name, "parent": {"id": "0"}}).encode())
+        return str(created["id"])
+
+    def upload(self, filename: str, content: bytes, content_type: str,
+               folder_id: str) -> str:
+        """Upload a file; same-name re-runs become a new version instead
+        of failing, so the daily snapshot is idempotent within a day."""
+        boundary = f"fqk-{secrets.token_hex(16)}"
+        body = build_multipart(filename, folder_id, content, content_type, boundary)
+        try:
+            r = self._request("POST", "/upload/files/content", body,
+                              f"multipart/form-data; boundary={boundary}")
+        except urllib.error.HTTPError as exc:
+            if exc.code != 409:
+                raise
+            conflict = json.loads(exc.read().decode() or "{}")
+            file_id = (conflict.get("context_info", {})
+                       .get("conflicts", {}).get("id"))
+            if not file_id:
+                raise
+            r = self._request("POST", f"/upload/files/{file_id}/content", body,
+                              f"multipart/form-data; boundary={boundary}")
+        entries = r.get("entries") or [r]
+        return str(entries[0]["id"])
+
+
+def maybe_box_snapshot(verdicts: list[Verdict], today: date,
+                       dry_run: bool = False,
+                       env: dict | None = None) -> bool:
+    """Upload today's snapshot if enabled. Returns True if it ran.
+
+    Never raises: Box is an optional extra, a Box failure must not break
+    the GitHub issue flow — it is reported and the next wake retries.
+    """
+    env = os.environ if env is None else env
+    if not box_snapshot_enabled(env):
+        return False
+    files = snapshot_files(verdicts, today)
+    if dry_run:
+        for name, content, _ in files:
+            print(f"\n--- DRY RUN Box upload {name} ---")
+            print(content.decode(), end="")
+        print(f"dry-run: {len(files)} Box snapshot file(s) would upload, "
+              f"nothing sent.")
+        return True
+    try:
+        base = env.get("FQK_BOX_GATEWAY_BASE_URL") or discover_gateway_base("box")
+        box = BoxGateway(base)
+        folder_id = env.get("FQK_BOX_FOLDER_ID", "").strip()
+        if not folder_id:
+            folder_id = box.ensure_folder(
+                env.get("FQK_BOX_FOLDER_NAME", "").strip() or "free-quota-keeper")
+        for name, content, content_type in files:
+            file_id = box.upload(name, content, content_type, folder_id)
+            print(f"box snapshot uploaded: {name} (file id {file_id})")
+    except Exception as exc:  # optional extra — warn, don't fail the check
+        print(f"warn: Box snapshot failed: {exc} (will retry next wake)",
+              file=sys.stderr)
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -320,15 +507,18 @@ def cmd_check(args: argparse.Namespace) -> int:
             print(issue_title(v))
             print(issue_body(v, today))
         print(f"\ndry-run: {len(todo)} issue action(s) would run, nothing sent.")
+        maybe_box_snapshot(verdicts, today, dry_run=True)
         return 0
 
     if not todo:
         print("nothing to file; going back to sleep.")
+        maybe_box_snapshot(verdicts, today)
         return 0
 
     repo = os.environ.get("FQK_REPO", "")
     if not repo:
         print("error: FQK_REPO (owner/repo) not set", file=sys.stderr)
+        maybe_box_snapshot(verdicts, today)
         return 2
     base = os.environ.get("FQK_GATEWAY_BASE_URL") or discover_gateway_base()
     gh = GitHubGateway(base, repo)
@@ -355,6 +545,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             print(f"error filing {v.entry.id}: {exc} (will retry next wake)",
                   file=sys.stderr)
     save_state(state_path, state)
+    maybe_box_snapshot(verdicts, today)
     return 1 if failures else 0
 
 
